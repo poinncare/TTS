@@ -8,14 +8,15 @@
     <string>Aqua</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/open</string>
-        <string>-gj</string>
-        <string>-a</string>
-        <string>/Applications/TTS.app</string>
-        <string>--args</string>
+        <string>/Applications/TTS.app/Contents/MacOS/TTS</string>
         <string>--background</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
 </dict>
 </plist>

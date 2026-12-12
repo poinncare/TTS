@@ -1,6 +1,6 @@
 # TTS для macOS
 
-Небольшое приложение для озвучивания выделенного текста через ElevenLabs. Интерфейс написан на Objective-C и AppKit; речь не генерируется локально.
+Небольшое приложение для озвучивания выделенного текста через ElevenLabs. Если ElevenLabs сообщает, что для запроса не хватает кредитов, TTS использует системный голос macOS. Интерфейс написан на Objective-C и AppKit.
 
 ## Возможности
 
@@ -26,7 +26,9 @@ bash build.sh
 open TTS.app
 ```
 
-Перед первым запуском сохраните ключ в Связке ключей как пароль общего типа: **Сервис** — `just-aloud-api-key`, **Учётная запись** — имя вашей учётной записи macOS, **Пароль** — ваш ElevenLabs API-ключ. Приложение получает ключ напрямую из Связки ключей; не вставляйте его в исходники или Git.
+Для сборки нужен сертификат подписи кода `Local TTS Code Signing` в Связке ключей. Если его нет, создайте самоподписанный сертификат типа «Подписание кода» через «Связка ключей → Ассистент сертификатов → Создать сертификат» и настройте доверие для подписи кода. Можно указать другое имя через `TTS_SIGNING_IDENTITY`. Используйте один и тот же сертификат между сборками: после перехода на новую подпись macOS может один раз запросить разрешение повторно. Приватный ключ сертификата остаётся на этом Mac и не должен попадать в Git.
+
+Для нового ключа создайте в Связке ключей пароль общего типа. Укажите сервис `just-aloud-api-key`, имя вашей учётной записи macOS и API-ключ ElevenLabs в поле пароля. TTS также читает существующие записи с учётной записью `just-aloud` и проверяет ключ при каждом запросе озвучки.
 
 Дважды щёлкните по `TTS.app`, чтобы открыть окно выбора голоса. При выборе голоса прозвучит короткая фраза по-русски.
 
@@ -42,16 +44,25 @@ open TTS.app
 
 ## Автозапуск при входе в macOS
 
-Скопируйте собранное приложение в `/Applications/TTS.app`, затем установите LaunchAgent:
+При первой установке или обновлении выберите **Выйти из TTS** в его меню, если приложение запущено. Затем соберите приложение, замените предыдущую копию в `/Applications/TTS.app` через Finder и выполните команды.
 
 ```sh
+domain="gui/$(id -u)"
+agent="$HOME/Library/LaunchAgents/local.simple-elevenlabs-tts.plist"
 mkdir -p ~/Library/LaunchAgents
-cp LaunchAgent.plist ~/Library/LaunchAgents/local.simple-elevenlabs-tts.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.simple-elevenlabs-tts.plist
+if launchctl print "$domain/local.simple-elevenlabs-tts" >/dev/null 2>&1; then
+    launchctl bootout "$domain/local.simple-elevenlabs-tts"
+fi
+cp LaunchAgent.plist "$agent"
+launchctl enable "$domain/local.simple-elevenlabs-tts"
+launchctl bootstrap "$domain" "$agent"
 ```
 
-Отключить автозапуск можно в **Системные настройки → Основные → Объекты входа** или командой:
+TTS появится в строке меню сразу после установки и при каждом входе в macOS. LaunchAgent перезапустит TTS после сбоя. Команда **Выйти из TTS** останавливает приложение до ручного запуска или следующего входа.
+
+Чтобы отключить автозапуск, выполните команды ниже. Его также можно отключить в **Системные настройки → Основные → Объекты входа**.
 
 ```sh
-launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.simple-elevenlabs-tts.plist
+launchctl disable "gui/$(id -u)/local.simple-elevenlabs-tts"
+launchctl bootout "gui/$(id -u)/local.simple-elevenlabs-tts"
 ```
