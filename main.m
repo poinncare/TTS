@@ -1,12 +1,10 @@
 #import <AppKit/AppKit.h>
-#import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
-#import <NaturalLanguage/NaturalLanguage.h>
 #import <Vision/Vision.h>
+#import "speech_audio.h"
+#include <fcntl.h>
 
-static NSString *const DefaultVoice = @"JBFqnCBsd6RMkjVDRZzb";
-static NSString *const VoicePreference = @"voiceID";
 static NSString *const ShortcutPreference = @"selectionShortcut";
 static const UInt32 ShortcutModifierMask = controlKey | optionKey | shiftKey | cmdKey;
 static const EventHotKeyID SelectionHotKeyID = {0x54545321, 1};
@@ -117,83 +115,15 @@ static BOOL PostCopy(pid_t pid) {
     return posted;
 }
 
-static NSString *ReadKeyForAccount(NSString *account) {
-    NSTask *task = [NSTask new];
-    NSPipe *output = [NSPipe pipe];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/security"];
-    task.arguments = @[@"find-generic-password", @"-s", @"just-aloud-api-key",
-                       @"-a", account, @"-w"];
-    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardOutput = output;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    if (![task launchAndReturnError:NULL]) return nil;
-    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
-    if (task.terminationStatus != 0) return nil;
-    NSString *key = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    return [key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-}
-
-static void ReadKeyAsync(void (^completion)(NSString *key)) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *account = NSUserName();
-        NSString *key = ReadKeyForAccount(account);
-        if (!key.length && ![account isEqualToString:@"just-aloud"]) {
-            key = ReadKeyForAccount(@"just-aloud");
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(key); });
-    });
-}
-
-static NSString *RequestError(NSURLResponse *response, NSError *error, NSData *data, BOOL *quotaExceeded) {
-    if (quotaExceeded) *quotaExceeded = NO;
-    if (error) return error.localizedDescription;
-    if (![response isKindOfClass:NSHTTPURLResponse.class]) return @"Пустой ответ ElevenLabs.";
-    NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
-    if (status >= 200 && status < 300) return nil;
-    id payload = data.length ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:NULL] : nil;
-    NSDictionary *body = [payload isKindOfClass:NSDictionary.class] ? payload : nil;
-    id rawDetail = body[@"detail"];
-    NSDictionary *detail = [rawDetail isKindOfClass:NSDictionary.class] ? rawDetail : body;
-    NSString *serverMessage = [detail[@"message"] isKindOfClass:NSString.class] ? detail[@"message"] : nil;
-    BOOL quotaReached = status == 402 || (status >= 400 && status < 500 &&
-        ([detail[@"status"] isEqual:@"quota_exceeded"] || [detail[@"code"] isEqual:@"quota_exceeded"] ||
-         ([serverMessage localizedCaseInsensitiveContainsString:@"exceeds your quota"] &&
-          [serverMessage localizedCaseInsensitiveContainsString:@"credits"])));
-    serverMessage = [[serverMessage componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
-                     componentsJoinedByString:@" "];
-    if (serverMessage.length > 240) serverMessage = [[serverMessage substringToIndex:240] stringByAppendingString:@"…"];
-    NSString *suffix = serverMessage.length ? [NSString stringWithFormat:@" %@", serverMessage] : @"";
-    if (quotaReached) {
-        if (quotaExceeded) *quotaExceeded = YES;
-        return [NSString stringWithFormat:@"В ElevenLabs не хватает кредитов.%@", suffix];
-    }
-    if (status == 401) return [NSString stringWithFormat:@"ElevenLabs не принял API-ключ (HTTP 401). Проверь запись just-aloud-api-key в Связке ключей.%@", suffix];
-    if (status == 403) return [NSString stringWithFormat:@"ElevenLabs запретил этот запрос (HTTP 403). Проверь права ключа и ограничение по IP.%@", suffix];
-    if (status == 429) return @"ElevenLabs ограничил запросы. Проверь остаток кредитов и попробуй позже.";
-    return [NSString stringWithFormat:@"ElevenLabs вернул ошибку HTTP %ld.%@", (long)status, suffix];
-}
-
-@interface TTSApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSComboBoxDelegate,
-                              AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate, NSURLSessionTaskDelegate>
+@interface TTSApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate>
 @property (nonatomic, strong) NSStatusItem *status;
 @property (nonatomic, strong) NSWindow *voiceWindow;
-@property (nonatomic, strong) NSComboBox *voicePicker;
-@property (nonatomic, strong) NSTextField *voiceStatus;
-@property (nonatomic, copy) NSString *voiceProblem;
-@property (nonatomic, strong) NSTimer *voiceRefreshTimer;
 @property (nonatomic, strong) NSButton *stopButton;
 @property (nonatomic, strong) NSTextField *shortcutHint;
 @property (nonatomic, strong) NSButton *shortcutButton;
 @property (nonatomic, strong) id shortcutMonitor;
-@property (nonatomic, copy) NSArray<NSDictionary *> *voices;
-@property (nonatomic, strong) NSURLSession *session;
-@property (nonatomic, strong) NSURLSessionDataTask *speech;
-@property (nonatomic, strong) AVAudioPlayer *player;
-@property (nonatomic, strong) AVSpeechSynthesizer *localSpeech;
-@property BOOL loadingVoices;
-@property BOOL loadingSpeechKey;
-@property BOOL updatingVoicePicker;
+@property (nonatomic, strong) NSTask *speech;
+@property (nonatomic, strong) TTSSpeechAudio *player;
 @property BOOL readingSelection;
 @property NSUInteger generation;
 @property EventHotKeyRef selectionHotKey;
@@ -219,12 +149,6 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 @implementation TTSApp
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.timeoutIntervalForRequest = 25;
-    config.timeoutIntervalForResource = 75;
-    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
-    self.voices = @[@{@"voice_id": DefaultVoice, @"name": @"George"}];
-
     self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
@@ -253,12 +177,10 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         self.hotKeyHandler = handler;
         [self registerSelectionShortcut];
     }
-    [self loadVoicesShowingErrors:NO];
-    self.voiceRefreshTimer = [NSTimer scheduledTimerWithTimeInterval:60 target:self selector:@selector(refreshVoices:) userInfo:nil repeats:YES];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
-    [self.voiceRefreshTimer invalidate];
+    [self stop:nil];
     if (self.shortcutMonitor) [NSEvent removeMonitor:self.shortcutMonitor];
     if (self.selectionHotKey) UnregisterEventHotKey(self.selectionHotKey);
     if (self.hotKeyHandler) RemoveEventHandler(self.hotKeyHandler);
@@ -292,23 +214,15 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
         self.voiceWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 490, 205)
                                                       styleMask:style backing:NSBackingStoreBuffered defer:NO];
-        self.voiceWindow.title = @"TTS — выбор голоса";
+        self.voiceWindow.title = @"Настройки TTS";
         self.voiceWindow.releasedWhenClosed = NO;
         self.voiceWindow.delegate = self;
         [self.voiceWindow center];
 
-        self.voicePicker = [[NSComboBox alloc] initWithFrame:NSZeroRect];
-        self.voicePicker.editable = NO;
-        self.voicePicker.numberOfVisibleItems = 12;
-        self.voicePicker.delegate = self;
-        self.voicePicker.accessibilityLabel = @"Голос ElevenLabs";
-        [self.voicePicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSTextField *label = [NSTextField labelWithString:@"Голос"];
-        NSStackView *voiceRow = [NSStackView stackViewWithViews:@[label, self.voicePicker]];
+        NSTextField *label = [NSTextField labelWithString:@"Голос Ava (Microsoft Edge)"];
+        NSButton *preview = [NSButton buttonWithTitle:@"Прослушать" target:self action:@selector(previewVoice:)];
+        NSStackView *voiceRow = [NSStackView stackViewWithViews:@[label, preview]];
         voiceRow.alignment = NSLayoutAttributeFirstBaseline;
-        [label setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [label setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
 
         NSTextField *shortcutLabel = [NSTextField labelWithString:@"Сочетание"];
         self.shortcutButton = [NSButton buttonWithTitle:@"" target:self action:@selector(recordShortcut:)];
@@ -321,11 +235,9 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         self.stopButton = [NSButton buttonWithTitle:@"Остановить" target:self action:@selector(stop:)];
         NSStackView *buttons = [NSStackView stackViewWithViews:@[clipboard, self.stopButton]];
 
-        self.voiceStatus = [NSTextField wrappingLabelWithString:@""];
-        self.voiceStatus.textColor = NSColor.secondaryLabelColor;
         self.shortcutHint = [NSTextField wrappingLabelWithString:@""];
         self.shortcutHint.textColor = NSColor.secondaryLabelColor;
-        NSStackView *content = [NSStackView stackViewWithViews:@[voiceRow, self.voiceStatus, shortcutRow, buttons, self.shortcutHint]];
+        NSStackView *content = [NSStackView stackViewWithViews:@[voiceRow, shortcutRow, buttons, self.shortcutHint]];
         content.orientation = NSUserInterfaceLayoutOrientationVertical;
         content.alignment = NSLayoutAttributeLeading;
         content.spacing = 12;
@@ -336,12 +248,9 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
             [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
             [content.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
             [content.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20],
-            [voiceRow.widthAnchor constraintEqualToAnchor:content.widthAnchor],
             [self.shortcutHint.widthAnchor constraintEqualToAnchor:content.widthAnchor]
         ]];
     }
-    [self loadVoicesShowingErrors:NO];
-    [self updateVoicePicker];
     [self updateStatus];
     [self updateShortcutHint];
     [NSApp activate];
@@ -436,57 +345,6 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     [self updateShortcutHint];
 }
 
-- (void)updateVoicePicker {
-    if (!self.voicePicker) return;
-    self.updatingVoicePicker = YES;
-    [self.voicePicker removeAllItems];
-    NSString *selected = self.selectedVoice;
-    NSCountedSet *names = [NSCountedSet setWithArray:[self.voices valueForKey:@"name"]];
-    for (NSUInteger index = 0; index < self.voices.count; index++) {
-        NSDictionary *voice = self.voices[index];
-        NSString *name = voice[@"name"];
-        if ([names countForObject:name] > 1) {
-            name = [NSString stringWithFormat:@"%@ (%@)", name, voice[@"voice_id"]];
-        }
-        [self.voicePicker addItemWithObjectValue:name];
-        if ([voice[@"voice_id"] isEqual:selected]) [self.voicePicker selectItemAtIndex:(NSInteger)index];
-    }
-    self.updatingVoicePicker = NO;
-    self.voicePicker.enabled = self.voices.count > 0;
-    self.voiceStatus.stringValue = self.loadingVoices ? @"Обновляю голоса…" : (self.voiceProblem ?: @"");
-}
-
-- (void)comboBoxSelectionDidChange:(NSNotification *)notification {
-    if (notification.object != self.voicePicker || self.updatingVoicePicker) return;
-    NSInteger index = self.voicePicker.indexOfSelectedItem;
-    if (index < 0 || (NSUInteger)index >= self.voices.count) return;
-    NSMenuItem *choice = [NSMenuItem new];
-    choice.representedObject = self.voices[(NSUInteger)index][@"voice_id"];
-    [self selectVoice:choice];
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
-        willPerformHTTPRedirection:(NSHTTPURLResponse *)response
-                       newRequest:(NSURLRequest *)request
-                completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    completionHandler(nil);
-}
-
-- (NSMutableURLRequest *)requestForPath:(NSString *)path query:(NSArray<NSURLQueryItem *> *)query key:(NSString *)key {
-    NSURLComponents *url = [NSURLComponents new];
-    url.scheme = @"https";
-    url.host = @"api.elevenlabs.io";
-    url.path = path;
-    url.queryItems = query;
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url.URL];
-    [request setValue:key forHTTPHeaderField:@"xi-api-key"];
-    return request;
-}
-
-- (NSString *)selectedVoice {
-    return [NSUserDefaults.standardUserDefaults stringForKey:VoicePreference] ?: DefaultVoice;
-}
-
 - (NSMenuItem *)item:(NSString *)title action:(SEL)action enabled:(BOOL)enabled {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
     item.target = self;
@@ -495,106 +353,21 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    [self loadVoicesShowingErrors:NO];
     [menu removeAllItems];
     [menu addItem:[self item:@"Открыть окно TTS…" action:@selector(showVoiceWindow:) enabled:YES]];
     if (!AXIsProcessTrusted()) {
         [menu addItem:[self item:@"Разрешить чтение выделенного текста…" action:@selector(requestAccessibility:) enabled:YES]];
     }
     [menu addItem:[self item:@"Озвучить из буфера" action:@selector(speakClipboard:) enabled:YES]];
-    [menu addItem:[self item:@"Остановить" action:@selector(stop:)
-                          enabled:self.loadingSpeechKey || self.speech || self.player || self.localSpeech]];
-    [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *voiceItem = [self item:@"Голос" action:NULL enabled:YES];
-    NSMenu *voiceMenu = [NSMenu new];
-    for (NSDictionary *voice in self.voices) {
-        NSMenuItem *choice = [self item:voice[@"name"] action:@selector(selectVoice:) enabled:YES];
-        choice.representedObject = voice[@"voice_id"];
-        choice.state = [choice.representedObject isEqual:self.selectedVoice] ? NSControlStateValueOn : NSControlStateValueOff;
-        [voiceMenu addItem:choice];
-    }
-    voiceItem.submenu = voiceMenu;
-    [menu addItem:voiceItem];
+    [menu addItem:[self item:@"Остановить" action:@selector(stop:) enabled:self.speech || self.player]];
+    [menu addItem:[self item:@"Прослушать Ava" action:@selector(previewVoice:) enabled:YES]];
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:[self item:@"Выйти из TTS" action:@selector(quit:) enabled:YES]];
 }
 
-- (void)selectVoice:(NSMenuItem *)choice {
-    if (!choice.representedObject) return;
-    [NSUserDefaults.standardUserDefaults setObject:choice.representedObject forKey:VoicePreference];
-    for (NSUInteger index = 0; index < self.voices.count; index++) {
-        if ([self.voices[index][@"voice_id"] isEqual:choice.representedObject]) {
-            if (self.voicePicker.indexOfSelectedItem != (NSInteger)index) {
-                self.updatingVoicePicker = YES;
-                [self.voicePicker selectItemAtIndex:(NSInteger)index];
-                self.updatingVoicePicker = NO;
-            }
-            break;
-        }
-    }
-    [self speak:@"Привет! Я проверяю этот голос." emptyMessage:@""];
-}
-
-- (void)refreshVoices:(id)sender {
-    [self loadVoicesShowingErrors:NO];
-}
-
-- (void)loadVoicesShowingErrors:(BOOL)showErrors {
-    if (self.loadingVoices) return;
-    self.loadingVoices = YES;
-    [self updateVoicePicker];
-    ReadKeyAsync(^(NSString *key) {
-        if (!key.length) {
-            self.loadingVoices = NO;
-            self.voiceProblem = @"Не удалось прочитать ключ ElevenLabs из Связки ключей. Повторю автоматически.";
-            [self updateVoicePicker];
-            return;
-        }
-        [self loadVoicePage:nil collected:[NSMutableArray array] remaining:5 key:key];
-    });
-}
-
-- (void)loadVoicePage:(NSString *)token collected:(NSMutableArray<NSDictionary *> *)voices
-            remaining:(NSUInteger)remaining key:(NSString *)key {
-    NSMutableArray *query = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"page_size" value:@"100"]];
-    if (token) [query addObject:[NSURLQueryItem queryItemWithName:@"next_page_token" value:token]];
-    NSURLRequest *request = [self requestForPath:@"/v2/voices" query:query key:key];
-    [[self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSString *problem = RequestError(response, error, data, NULL);
-        id page = data && !problem ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        NSArray *entries = [page isKindOfClass:NSDictionary.class] ? page[@"voices"] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (![entries isKindOfClass:NSArray.class]) {
-                self.loadingVoices = NO;
-                self.voiceProblem = [NSString stringWithFormat:@"%@ Повторю автоматически.", problem ?: @"Не удалось загрузить голоса ElevenLabs."];
-                [self updateVoicePicker];
-                return;
-            }
-            for (id entry in entries) {
-                if ([entry isKindOfClass:NSDictionary.class] &&
-                    [entry[@"name"] isKindOfClass:NSString.class] &&
-                    [entry[@"voice_id"] isKindOfClass:NSString.class]) {
-                    [voices addObject:entry];
-                }
-            }
-            id next = page[@"next_page_token"];
-            if (remaining > 1 && [next isKindOfClass:NSString.class] && [next length]) {
-                [self loadVoicePage:next collected:voices remaining:remaining - 1 key:key];
-                return;
-            }
-            self.loadingVoices = NO;
-            self.voiceProblem = voices.count ? nil : @"В аккаунте нет доступных голосов.";
-            self.voices = [voices sortedArrayUsingDescriptors:@[
-                    [NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedStandardCompare:)]
-                ]];
-            if (voices.count) {
-                if (![[self.voices valueForKey:@"voice_id"] containsObject:self.selectedVoice]) {
-                    [NSUserDefaults.standardUserDefaults setObject:self.voices.firstObject[@"voice_id"] forKey:VoicePreference];
-                }
-            }
-            [self updateVoicePicker];
-        });
-    }] resume];
+- (void)previewVoice:(id)sender {
+    [self speak:@"Проверим новый голос. Could you read this message out loud? Если всё хорошо, we're ready to go."
+   emptyMessage:@""];
 }
 
 - (void)speakSelection:(NSPasteboard *)pasteboard userData:(NSString *)userData error:(NSString **)error {
@@ -720,126 +493,87 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 - (void)speak:(NSString *)input emptyMessage:(NSString *)emptyMessage {
     NSString *text = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) { [self showError:emptyMessage]; return; }
-    if (text.length > 10000) { [self showError:@"Выдели фрагмент до 10 000 символов."]; return; }
-    NSString *voice = self.selectedVoice;
-    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"];
-    if (!voice.length || [voice rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) {
-        [self showError:@"Открой TTS.app и выбери голос."];
+    [self stop:nil];
+    NSUInteger generation = self.generation;
+    TTSSpeechAudio *player = [TTSSpeechAudio new];
+    if (!player) {
+        [self showError:@"Не удалось подготовить воспроизведение аудио."];
         return;
     }
-    [self stop:nil];
-    [self loadKeyAndSpeak:text voice:voice generation:self.generation rejectedKey:nil problem:nil];
-}
-
-- (void)loadKeyAndSpeak:(NSString *)text voice:(NSString *)voice generation:(NSUInteger)generation
-           rejectedKey:(NSString *)rejectedKey problem:(NSString *)problem {
-    self.loadingSpeechKey = YES;
-    [self updateStatus];
-    ReadKeyAsync(^(NSString *key) {
-        if (generation != self.generation) return;
-        self.loadingSpeechKey = NO;
-        if (!key.length || [key isEqualToString:rejectedKey]) {
-            [self updateStatus];
-            [self showError:problem ?: @"Не удалось прочитать ключ ElevenLabs. Проверь запись just-aloud-api-key в Связке ключей."];
-            return;
+    NSData *inputData = [text dataUsingEncoding:NSUTF8StringEncoding];
+    NSURL *helper = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"tts-edge/tts-edge"];
+    NSTask *task = [NSTask new];
+    task.executableURL = helper;
+    NSPipe *inputPipe = [NSPipe pipe];
+    NSPipe *outputPipe = [NSPipe pipe];
+    task.standardInput = inputPipe;
+    task.standardOutput = outputPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSFileHandle *writer = inputPipe.fileHandleForWriting;
+    fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1);
+    if (![task launchAndReturnError:NULL]) {
+        [self showError:@"Не удалось запустить озвучку Ava. Переустанови TTS."];
+        return;
+    }
+    self.speech = task;
+    self.player = player;
+    __weak TTSApp *weakSelf = self;
+    player.didStart = ^{
+        [weakSelf updateStatus];
+    };
+    player.didFinish = ^(BOOL success) {
+        TTSApp *app = weakSelf;
+        if (!app || generation != app.generation) return;
+        if (success) {
+            app.player = nil;
+            [app updateStatus];
+        } else {
+            [app stop:nil];
+            [app showError:@"Не удалось воспроизвести аудио."];
         }
-        [self requestSpeech:text voice:voice key:key generation:generation retried:(rejectedKey != nil)];
-    });
-}
-
-- (void)requestSpeech:(NSString *)text voice:(NSString *)voice key:(NSString *)key
-            generation:(NSUInteger)generation retried:(BOOL)retried {
-    NSString *path = [@"/v1/text-to-speech/" stringByAppendingString:voice];
-    NSMutableURLRequest *request = [self requestForPath:path query:nil key:key];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"audio/mpeg" forHTTPHeaderField:@"Accept"];
-    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
-        @"text": text, @"model_id": @"eleven_multilingual_v2"
-    } options:0 error:NULL];
-
-    self.speech = [self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        BOOL quotaExceeded;
-        NSString *problem = RequestError(response, error, data, &quotaExceeded);
+    };
+    [self updateStatus];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL sent = [writer writeData:inputData error:NULL];
+        [writer closeAndReturnError:NULL];
+        NSFileHandle *reader = outputPipe.fileHandleForReading;
+        NSError *readError = nil;
+        while (true) {
+            NSData *chunk = [reader readDataUpToLength:4096 error:&readError];
+            if (!chunk.length) break;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation == self.generation) [player appendData:chunk];
+            });
+        }
+        [reader closeAndReturnError:NULL];
+        [task waitUntilExit];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != self.generation) return;
             self.speech = nil;
-            if (problem) {
-                if (quotaExceeded) {
-                    [self speakLocally:text];
-                    return;
-                }
-                if (!retried && [response isKindOfClass:NSHTTPURLResponse.class] &&
-                    ((NSHTTPURLResponse *)response).statusCode == 401) {
-                    [self loadKeyAndSpeak:text voice:voice generation:generation rejectedKey:key problem:problem];
-                    return;
-                }
-                [self updateStatus];
-                [self showError:problem];
+            if (!sent || readError || task.terminationStatus != 0) {
+                [self stop:nil];
+                [self showError:@"Ava недоступна. Проверь интернет-соединение и попробуй ещё раз."];
                 return;
             }
-            if ([response.MIMEType hasPrefix:@"audio/"] && data.length) {
-                self.player = [[AVAudioPlayer alloc] initWithData:data error:NULL];
-                self.player.delegate = self;
-            }
-            if (![self.player play]) {
-                self.player = nil;
-                [self showError:@"Не удалось воспроизвести аудио."];
-            }
-            [self updateStatus];
+            [player finishInput];
         });
-    }];
-    [self.speech resume];
-    [self updateStatus];
-}
-
-- (void)speakLocally:(NSString *)text {
-    AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
-    NSString *language = [NLLanguageRecognizer dominantLanguageForString:text];
-    if (language.length) utterance.voice = [AVSpeechSynthesisVoice voiceWithLanguage:language];
-    self.localSpeech = [AVSpeechSynthesizer new];
-    self.localSpeech.delegate = self;
-    [self.localSpeech speakUtterance:utterance];
-    [self updateStatus];
-}
-
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (synthesizer != self.localSpeech) return;
-        self.localSpeech = nil;
-        [self updateStatus];
     });
-}
-
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
-    [self speechSynthesizer:synthesizer didFinishSpeechUtterance:utterance];
-}
-
-- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
-    if (player != self.player) return;
-    self.player = nil;
-    [self updateStatus];
 }
 
 - (void)stop:(id)sender {
     self.generation += 1;
-    self.loadingSpeechKey = NO;
-    [self.speech cancel];
+    if (self.speech.running) [self.speech terminate];
     self.speech = nil;
-    [self.player stop];
+    [self.player cancel];
     self.player = nil;
-    [self.localSpeech stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-    self.localSpeech = nil;
     [self updateStatus];
 }
 
 - (void)updateStatus {
-    BOOL pending = self.loadingSpeechKey || self.speech;
-    BOOL playing = self.player || self.localSpeech;
-    self.status.button.title = pending ? @"TTS…" : playing ? @"▶ TTS" : @"TTS";
-    self.status.button.toolTip = self.localSpeech
-        ? @"Голос macOS. В ElevenLabs не хватает кредитов." : @"Озвучивание через ElevenLabs";
-    self.stopButton.enabled = pending || playing;
+    BOOL pending = self.speech || self.player;
+    self.status.button.title = self.player.playing ? @"▶ TTS" : pending ? @"TTS…" : @"TTS";
+    self.status.button.toolTip = @"Ava · Microsoft Edge";
+    self.stopButton.enabled = pending;
 }
 
 - (void)showError:(NSString *)message {
